@@ -56,7 +56,9 @@ Flags go before the files.
 
 filedrop targets Ubuntu 22.04, 24.04 and 26.04 on x86_64. Build the binary first, as described in [Build](#build).
 
-On each machine, once:
+On the build machine itself, `sudo make install` copies the binary and the unit file and reloads systemd.
+
+On each other machine, once:
 
 ```
 scp dist/filedrop filedrop@.service user@host:
@@ -90,6 +92,8 @@ ExecStart=/usr/local/bin/filedrop serve -dir /home/ivan/Downloads
 sudo install -m755 filedrop /usr/local/bin/filedrop
 sudo systemctl restart 'filedrop@*'
 ```
+
+On the build machine, `make build && sudo make install` does the same.
 
 Use `install`, not `cp`: `cp` over a running binary fails with "Text file busy".
 
@@ -163,6 +167,7 @@ Only Docker is needed on the build machine.
 ```
 make build          # dist/filedrop for linux/amd64
 make test           # go vet and go test
+sudo make install   # install dist/filedrop on this machine
 ```
 
 With Go 1.26 or later installed, `CGO_ENABLED=0 go build` and `go test ./...` work too. The code uses only the standard library.
