@@ -509,43 +509,25 @@ func TestAnnounceJSON(t *testing.T) {
 }
 
 func TestParseReply(t *testing.T) {
-	// A reply of a service from before the id field.
-	old := `{"v":1,"name":"ivan@printer-pc","user":"ivan","host":"printer-pc","port":40123}`
-	if a, ok := parseReply([]byte(old)); !ok || a != (announce{V: 1, Name: "ivan@printer-pc", Port: 40123}) {
-		t.Errorf("parseReply(old format) = %+v, %v", a, ok)
+	if a, ok := parseReply([]byte(`{"v":1,"name":"a","port":1,"id":"x","later":"field"}`)); !ok || a != (announce{V: 1, Name: "a", Port: 1, ID: "x"}) {
+		t.Errorf("parseReply = %+v, %v", a, ok)
 	}
 	for _, bad := range []string{
 		``,
 		`FILEDROP?1`,
-		`{"v":2,"name":"a","port":1}`,
-		`{"v":1,"name":"","port":1}`,
-		`{"v":1,"name":"a","port":0}`,
-		`{"v":1,"name":"a","port":70000}`,
-		`{"v":1,"name":"a\nb","port":1}`,
-		`{"v":1,"name":"\u001b[2J","port":1}`,
-		`{"v":1,"name":"` + strings.Repeat("x", maxServiceName+1) + `","port":1}`,
+		`{"v":2,"name":"a","port":1,"id":"x"}`,
+		`{"v":1,"name":"a","port":1}`,
+		`{"v":1,"name":"a","port":1,"id":""}`,
+		`{"v":1,"name":"","port":1,"id":"x"}`,
+		`{"v":1,"name":"a","port":0,"id":"x"}`,
+		`{"v":1,"name":"a","port":70000,"id":"x"}`,
+		`{"v":1,"name":"a\nb","port":1,"id":"x"}`,
+		`{"v":1,"name":"\u001b[2J","port":1,"id":"x"}`,
+		`{"v":1,"name":"` + strings.Repeat("x", maxServiceName+1) + `","port":1,"id":"x"}`,
 	} {
 		if a, ok := parseReply([]byte(bad)); ok {
 			t.Errorf("parseReply(%q) = %+v, want a refusal", bad, a)
 		}
-	}
-}
-
-func TestPeerKey(t *testing.T) {
-	a1 := announce{Name: "ivan@laptop", ID: "aaaa"}
-	a2 := announce{Name: "ivan@laptop", ID: "bbbb"}
-	old := announce{Name: "ivan@laptop"}
-	if peerKey(a1) == peerKey(a2) {
-		t.Error("two services with one name share a key")
-	}
-	if peerKey(a1) != peerKey(announce{Name: "ivan@laptop", ID: "aaaa", Port: 1}) {
-		t.Error("replies of one service have different keys")
-	}
-	if peerKey(old) != peerKey(announce{Name: "ivan@laptop", Port: 2}) {
-		t.Error("replies of one old service have different keys")
-	}
-	if peerKey(old) == peerKey(a1) || peerKey(old) == peerKey(announce{Name: "x", ID: "ivan@laptop"}) {
-		t.Error("an old and a new service share a key")
 	}
 }
 

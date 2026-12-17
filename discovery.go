@@ -76,19 +76,10 @@ func validServiceName(s string) error {
 // parseReply decodes a discovery reply and reports whether it is usable.
 func parseReply(data []byte) (announce, bool) {
 	var a announce
-	if json.Unmarshal(data, &a) != nil || a.V != 1 || a.Port <= 0 || a.Port > 65535 || validServiceName(a.Name) != nil {
+	if json.Unmarshal(data, &a) != nil || a.V != 1 || a.ID == "" || a.Port <= 0 || a.Port > 65535 || validServiceName(a.Name) != nil {
 		return announce{}, false
 	}
 	return a, true
-}
-
-// peerKey identifies a service across its replies. Services from before the
-// id field are told apart by name only.
-func peerKey(a announce) string {
-	if a.ID != "" {
-		return "id\x00" + a.ID
-	}
-	return "name\x00" + a.Name
 }
 
 // ipv4Nets returns the IPv4 networks configured on an interface.
@@ -387,11 +378,10 @@ func discover(timeout time.Duration) ([]peer, error) {
 			continue
 		}
 		// A service can answer from several addresses: the first one is kept.
-		key := peerKey(a)
-		if _, dup := seen[key]; dup {
+		if _, dup := seen[a.ID]; dup {
 			continue
 		}
-		seen[key] = peer{Name: a.Name, Addr: net.JoinHostPort(src.IP.String(), strconv.Itoa(a.Port))}
+		seen[a.ID] = peer{Name: a.Name, Addr: net.JoinHostPort(src.IP.String(), strconv.Itoa(a.Port))}
 	}
 	close(done)
 	wg.Wait()
