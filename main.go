@@ -1,0 +1,140 @@
+// Command filedrop transfers files between machines on a local network.
+//
+// A receiving machine runs "filedrop serve". The sender discovers running
+// services over UDP multicast and uploads files to one of them with HTTP PUT.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const usage = `filedrop serve [-dir ~/Inbox] [-name $USER@$HOSTNAME] [-port 0]
+filedrop ls    [-timeout 1s]
+filedrop send  [-to <name part>] [-timeout 1s] file...
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	var err error
+	switch cmd {
+	case "serve":
+		err = cmdServe(args)
+	case "ls":
+		err = cmdLs(args)
+	case "send":
+		err = cmdSend(args)
+	case "help", "-h", "-help", "--help":
+		fmt.Print(usage)
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "filedrop: unknown command %q\n\n%s", cmd, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "filedrop:", err)
+		os.Exit(1)
+	}
+}
+
+// newFlagSet returns a subcommand flag set that prints the common usage
+// and exits with status 2 on a parse error.
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprint(fs.Output(), usage)
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
+func badUsage(fs *flag.FlagSet, msg string) {
+	fmt.Fprintf(os.Stderr, "filedrop %s: %s\n\n", fs.Name(), msg)
+	fs.Usage()
+	os.Exit(2)
+}
+
+func cmdServe(args []string) error {
+	fs := newFlagSet("serve")
+	dir := fs.String("dir", "~/Inbox", "directory for incoming files")
+	name := fs.String("name", currentUser()+"@"+hostname(), "service name shown to senders")
+	port := fs.Int("port", 0, "TCP port; 0 lets the kernel pick a free one")
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		badUsage(fs, "unexpected arguments")
+	}
+	if *port < 0 || *port > 65535 {
+		badUsage(fs, "invalid -port")
+	}
+	d, err := expandHome(*dir)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serve(ctx, d, *name, *port)
+}
+
+func cmdLs(args []string) error {
+	fs := newFlagSet("ls")
+	timeout := fs.Duration("timeout", time.Second, "how long to wait for replies")
+	fs.Parse(args)
+	if fs.NArg() > 0 {
+		badUsage(fs, "unexpected arguments")
+	}
+	return list(*timeout)
+}
+
+func cmdSend(args []string) error {
+	fs := newFlagSet("send")
+	to := fs.String("to", "", "part of the receiver's name")
+	timeout := fs.Duration("timeout", time.Second, "how long to wait for replies")
+	fs.Parse(args)
+	if fs.NArg() == 0 {
+		badUsage(fs, "no files given")
+	}
+	return send(fs.Args(), *to, *timeout)
+}
+
+// currentUser returns $USER, falling back to /etc/passwd when it is empty.
+func currentUser() string {
+	if u := os.Getenv("USER"); u != "" {
+		return u
+	}
+	if u, err := user.Current(); err == nil {
+		return u.Username
+	}
+	return "unknown"
+}
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		return "unknown"
+	}
+	return h
+}
+
+// expandHome expands a leading "~/": neither systemd nor flag defaults do it.
+func expandHome(p string) (string, error) {
+	if p != "~" && !strings.HasPrefix(p, "~/") {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, p[1:]), nil
+}

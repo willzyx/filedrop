@@ -1,0 +1,14 @@
+[Unit]
+Description=filedrop receiver for %i
+After=network.target
+
+[Service]
+User=%i
+ExecStart=/usr/local/bin/filedrop serve
+Restart=always
+RestartSec=5
+Environment=GOMEMLIMIT=20MiB
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+# Build output of `make build` (see Makefile)
+/dist/
+
+# Binary from a plain `go build`
+/filedrop
+
+# Test binary and coverage artifacts
+*.test
+*.out
+*.coverprofile
+coverage.*
+profile.cov
+
+# Go workspace file
+go.work
+go.work.sum
+
+# IDE
+.idea/
+*.iml
