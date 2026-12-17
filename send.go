@@ -14,6 +14,7 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode"
 )
 
 var errNoServices = errors.New("no services found")
@@ -93,23 +94,28 @@ func pickPeer(peers []peer, to string, in io.Reader, out io.Writer) (peer, error
 		return peer{}, errNoServices
 	}
 	if to != "" {
-		var matches []peer
+		var exact, partial []peer
 		for _, p := range peers {
 			if p.Name == to {
-				return p, nil
+				exact = append(exact, p)
 			}
 			if strings.Contains(p.Name, to) {
-				matches = append(matches, p)
+				partial = append(partial, p)
 			}
 		}
-		switch len(matches) {
-		case 0:
+		switch {
+		case len(exact) == 1:
+			return exact[0], nil
+		case len(exact) > 1: // nothing but the address tells them apart
+			printPeers(out, exact, false)
+			return peer{}, fmt.Errorf("%d services are named %q", len(exact), to)
+		case len(partial) == 0:
 			return peer{}, fmt.Errorf("no service name contains %q", to)
-		case 1:
-			return matches[0], nil
+		case len(partial) == 1:
+			return partial[0], nil
 		}
-		printPeers(out, matches, false)
-		return peer{}, fmt.Errorf("%d services match %q", len(matches), to)
+		printPeers(out, partial, false)
+		return peer{}, fmt.Errorf("%d services match %q", len(partial), to)
 	}
 	if len(peers) == 1 {
 		return peers[0], nil
@@ -163,11 +169,22 @@ func sendFile(client *http.Client, baseURL, path string) (final string, size int
 	}
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	text := strings.TrimSpace(string(msg))
+	text := printable(strings.TrimSpace(string(msg)))
 	if resp.StatusCode != http.StatusCreated {
 		return "", 0, fmt.Errorf("%s: %s", resp.Status, text)
 	}
 	return text, st.Size(), nil
+}
+
+// printable replaces control characters, so text from the network cannot
+// drive the terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // humanSize formats n bytes with decimal units: 12.3 MB.

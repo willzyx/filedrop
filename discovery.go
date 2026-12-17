@@ -1,7 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,16 +17,20 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Discovery protocol: a client multicasts the query to the group, and every
 // service in the group answers with a unicast announce from port 47474.
 const (
-	discoveryPort = 47474
-	query         = "FILEDROP?1"
-	queryRounds   = 3
-	queryInterval = 250 * time.Millisecond
-	rejoinEvery   = 30 * time.Second
+	discoveryPort  = 47474
+	query          = "FILEDROP?1"
+	queryRounds    = 3
+	queryInterval  = 250 * time.Millisecond
+	rejoinEvery    = 30 * time.Second
+	maxServiceName = 100 // bytes
+	localNetsTTL   = 5 * time.Second
 )
 
 var groupIP = [4]byte{239, 255, 77, 77}
@@ -32,15 +39,71 @@ var groupIP = [4]byte{239, 255, 77, 77}
 type announce struct {
 	V    int    `json:"v"`
 	Name string `json:"name"`
-	User string `json:"user"`
-	Host string `json:"host"`
 	Port int    `json:"port"`
+	// ID is random per service start. It tells two services with the same
+	// name apart, and one service that answers from several addresses from two.
+	ID string `json:"id"`
 }
 
 // peer is a discovered service.
 type peer struct {
 	Name string
 	Addr string // ip:port of its HTTP receiver
+}
+
+func newInstanceID() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// validServiceName rejects names that senders could not see or that would
+// garble their terminal.
+func validServiceName(s string) error {
+	switch {
+	case s == "":
+		return errors.New("the name is empty")
+	case len(s) > maxServiceName:
+		return fmt.Errorf("the name is longer than %d bytes", maxServiceName)
+	case !utf8.ValidString(s):
+		return errors.New("the name is not valid UTF-8")
+	case strings.ContainsFunc(s, unicode.IsControl):
+		return errors.New("the name contains a control character")
+	}
+	return nil
+}
+
+// parseReply decodes a discovery reply and reports whether it is usable.
+func parseReply(data []byte) (announce, bool) {
+	var a announce
+	if json.Unmarshal(data, &a) != nil || a.V != 1 || a.Port <= 0 || a.Port > 65535 || validServiceName(a.Name) != nil {
+		return announce{}, false
+	}
+	return a, true
+}
+
+// peerKey identifies a service across its replies. Services from before the
+// id field are told apart by name only.
+func peerKey(a announce) string {
+	if a.ID != "" {
+		return "id\x00" + a.ID
+	}
+	return "name\x00" + a.Name
+}
+
+// ipv4Nets returns the IPv4 networks configured on an interface.
+func ipv4Nets(ifi net.Interface) []*net.IPNet {
+	addrs, err := ifi.Addrs()
+	if err != nil {
+		return nil
+	}
+	var out []*net.IPNet
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+			out = append(out, ipn)
+		}
+	}
+	return out
 }
 
 // multicastIfaces lists the interfaces that are up, running, multicast-capable
@@ -57,18 +120,45 @@ func multicastIfaces() ([]net.Interface, error) {
 		if ifi.Flags&want != want || ifi.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 			continue
 		}
-		addrs, err := ifi.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, a := range addrs {
-			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
-				out = append(out, ifi)
-				break
-			}
+		if len(ipv4Nets(ifi)) > 0 {
+			out = append(out, ifi)
 		}
 	}
 	return out, nil
+}
+
+// localNets tells whether an address is on the local network: in the subnet of
+// one of the multicastIfaces, or this machine itself. These are the addresses
+// discovery can reach, so the service accepts queries and uploads only from
+// them. The list is reread every few seconds to follow DHCP changes.
+type localNets struct {
+	mu   sync.Mutex
+	nets []*net.IPNet
+	at   time.Time
+}
+
+var loopbackNet = &net.IPNet{IP: net.IPv4(127, 0, 0, 0).To4(), Mask: net.CIDRMask(8, 32)}
+
+func (l *localNets) contains(ip net.IP) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.at.IsZero() || time.Since(l.at) > localNetsTTL {
+		// On an error the previous list stays in use.
+		if ifaces, err := multicastIfaces(); err == nil {
+			nets := []*net.IPNet{loopbackNet}
+			for _, ifi := range ifaces {
+				nets = append(nets, ipv4Nets(ifi)...)
+			}
+			l.nets = nets
+		}
+		l.at = time.Now()
+	}
+	for _, n := range l.nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // setsockopt runs fn on the socket's file descriptor.
@@ -172,9 +262,10 @@ func (j *joiner) keepJoined(ctx context.Context) {
 	}
 }
 
-// respond answers queries until conn is closed. Linux delivers each multicast
-// datagram to every socket in the group, so every service on the host sees it.
-func respond(conn *net.UDPConn, payload []byte) {
+// respond answers queries from allowed addresses until conn is closed. Linux
+// delivers each multicast datagram to every socket in the group, so every
+// service on the host sees it.
+func respond(conn *net.UDPConn, payload []byte, allowed func(net.IP) bool) {
 	buf := make([]byte, 64)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)
@@ -185,13 +276,47 @@ func respond(conn *net.UDPConn, payload []byte) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		if string(buf[:n]) != query {
+		if string(buf[:n]) != query || !allowed(src.IP) {
 			continue
 		}
 		if _, err := conn.WriteToUDP(payload, src); err != nil {
 			log.Printf("reply to %s: %v", src, err)
 		}
 	}
+}
+
+// queryError says that no service answered and that the query did not go out
+// through some interfaces, which is the likely reason.
+type queryError struct {
+	msg  string
+	errs []error
+}
+
+func (e *queryError) Error() string   { return e.msg }
+func (e *queryError) Unwrap() []error { return e.errs }
+
+// newQueryError builds the error from the send failures by interface name.
+func newQueryError(failed map[string]error) error {
+	names := make([]string, 0, len(failed))
+	for name := range failed {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	e := &queryError{errs: []error{errNoServices}}
+	var parts []string
+	blocked := false
+	for _, name := range names {
+		err := failed[name]
+		e.errs = append(e.errs, err)
+		parts = append(parts, fmt.Sprintf("send query on %s: %v", name, err))
+		blocked = blocked || errors.Is(err, syscall.EPERM)
+	}
+	e.msg = errNoServices.Error() + ": "
+	if blocked {
+		e.msg += "multicast query blocked by a firewall or VPN policy: "
+	}
+	e.msg += strings.Join(parts, "; ")
+	return e
 }
 
 // discover multicasts the query through every interface and collects replies
@@ -214,11 +339,9 @@ func discover(timeout time.Duration) ([]peer, error) {
 	}
 
 	done := make(chan struct{})
-	var (
-		wg      sync.WaitGroup
-		sent    int
-		sendErr error
-	)
+	var wg sync.WaitGroup
+	sent := map[string]bool{}    // interfaces the query went out through
+	failed := map[string]error{} // the others, with the last error
 	wg.Go(func() {
 		dst := &net.UDPAddr{IP: net.IP(groupIP[:]), Port: discoveryPort}
 		// Multicast over Wi-Fi gets lost, so the query is repeated.
@@ -238,11 +361,12 @@ func discover(timeout time.Duration) ([]peer, error) {
 				if err == nil {
 					_, err = conn.WriteToUDP([]byte(query), dst)
 				}
-				if err != nil {
-					sendErr = fmt.Errorf("send query on %s: %w", ifi.Name, err)
-					continue
+				if err == nil {
+					sent[ifi.Name] = true
+					delete(failed, ifi.Name)
+				} else if !sent[ifi.Name] {
+					failed[ifi.Name] = err
 				}
-				sent++
 			}
 		}
 	})
@@ -258,14 +382,16 @@ func discover(timeout time.Duration) ([]peer, error) {
 			}
 			break
 		}
-		var a announce
-		if json.Unmarshal(buf[:n], &a) != nil || a.V != 1 || a.Name == "" || a.Port <= 0 || a.Port > 65535 {
+		a, ok := parseReply(buf[:n])
+		if !ok {
 			continue
 		}
-		if _, dup := seen[a.Name]; dup {
+		// A service can answer from several addresses: the first one is kept.
+		key := peerKey(a)
+		if _, dup := seen[key]; dup {
 			continue
 		}
-		seen[a.Name] = peer{Name: a.Name, Addr: net.JoinHostPort(src.IP.String(), strconv.Itoa(a.Port))}
+		seen[key] = peer{Name: a.Name, Addr: net.JoinHostPort(src.IP.String(), strconv.Itoa(a.Port))}
 	}
 	close(done)
 	wg.Wait()
@@ -273,16 +399,15 @@ func discover(timeout time.Duration) ([]peer, error) {
 	if readErr != nil {
 		return nil, readErr
 	}
-	if len(seen) == 0 && sent == 0 && sendErr != nil {
-		if errors.Is(sendErr, syscall.EPERM) {
-			return nil, fmt.Errorf("multicast query blocked by a firewall or VPN policy: %w", sendErr)
-		}
-		return nil, sendErr
+	if len(seen) == 0 && len(failed) > 0 {
+		return nil, newQueryError(failed)
 	}
 	peers := make([]peer, 0, len(seen))
 	for _, p := range seen {
 		peers = append(peers, p)
 	}
-	slices.SortFunc(peers, func(a, b peer) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(peers, func(a, b peer) int {
+		return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.Addr, b.Addr))
+	})
 	return peers, nil
 }

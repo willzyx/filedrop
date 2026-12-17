@@ -8,16 +8,18 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
 
-const usage = `filedrop serve [-dir ~/Inbox] [-name $USER@$HOSTNAME] [-port 0]
+const usage = `filedrop serve [-dir ~/Inbox] [-name $USER@$HOSTNAME] [-port 0] [-min-free 1GB]
 filedrop ls    [-timeout 1s]
 filedrop send  [-to <name part>] [-timeout 1s] file...
 `
@@ -71,6 +73,7 @@ func cmdServe(args []string) error {
 	dir := fs.String("dir", "~/Inbox", "directory for incoming files")
 	name := fs.String("name", currentUser()+"@"+hostname(), "service name shown to senders")
 	port := fs.Int("port", 0, "TCP port; 0 lets the kernel pick a free one")
+	minFree := fs.String("min-free", "1GB", "refuse uploads that would leave less free disk space; 0 turns the check off")
 	fs.Parse(args)
 	if fs.NArg() > 0 {
 		badUsage(fs, "unexpected arguments")
@@ -78,13 +81,20 @@ func cmdServe(args []string) error {
 	if *port < 0 || *port > 65535 {
 		badUsage(fs, "invalid -port")
 	}
+	if err := validServiceName(*name); err != nil {
+		badUsage(fs, "invalid -name: "+err.Error())
+	}
+	reserve, err := parseSize(*minFree)
+	if err != nil {
+		badUsage(fs, "invalid -min-free: use a number of bytes or a size such as 500MB")
+	}
 	d, err := expandHome(*dir)
 	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, d, *name, *port)
+	return serve(ctx, d, *name, *port, reserve)
 }
 
 func cmdLs(args []string) error {
@@ -93,6 +103,9 @@ func cmdLs(args []string) error {
 	fs.Parse(args)
 	if fs.NArg() > 0 {
 		badUsage(fs, "unexpected arguments")
+	}
+	if *timeout <= 0 {
+		badUsage(fs, "invalid -timeout")
 	}
 	return list(*timeout)
 }
@@ -105,7 +118,29 @@ func cmdSend(args []string) error {
 	if fs.NArg() == 0 {
 		badUsage(fs, "no files given")
 	}
+	if *timeout <= 0 {
+		badUsage(fs, "invalid -timeout")
+	}
 	return send(fs.Args(), *to, *timeout)
+}
+
+// parseSize reads a number of bytes with an optional decimal unit: "500MB".
+func parseSize(s string) (int64, error) {
+	num, mult := strings.ToUpper(strings.TrimSpace(s)), int64(1)
+	for _, u := range []struct {
+		suffix string
+		mult   int64
+	}{{"KB", 1e3}, {"MB", 1e6}, {"GB", 1e9}, {"TB", 1e12}, {"B", 1}} {
+		if rest, ok := strings.CutSuffix(num, u.suffix); ok {
+			num, mult = strings.TrimSpace(rest), u.mult
+			break
+		}
+	}
+	v, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || v < 0 || v > math.MaxInt64/mult {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	return v * mult, nil
 }
 
 // currentUser returns $USER, falling back to /etc/passwd when it is empty.

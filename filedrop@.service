@@ -7,8 +7,34 @@ User=%i
 ExecStart=/usr/local/bin/filedrop serve
 Restart=always
 RestartSec=5
+
+# Received files are readable by their owner only.
+UMask=0077
+
 Environment=GOMEMLIMIT=20MiB
+MemoryMax=64M
+
+# The service needs the network and the user's files, nothing else.
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=full
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# AF_NETLINK lists the network interfaces.
+RestrictAddressFamilies=AF_INET AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 
 [Install]
 WantedBy=multi-user.target
